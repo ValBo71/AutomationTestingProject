@@ -1,12 +1,31 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import exec from 'k6/execution';
+import { Rate } from 'k6/metrics';
 
 // Read environment variables with defaults
 const BASE_URL = __ENV.BASE_URL || 'https://automationexercise.com';
 const USERS = parseInt(__ENV.USERS || '20', 10);
 const RAMPUP = __ENV.RAMPUP || '60s';
 const DURATION = __ENV.DURATION || '60s';
+
+// The site is a shared public demo and sheds load: about one request in twenty - more under load - is
+// turned away with "503 This website is under heavy load (queue full)" before the application sees it.
+// Those refusals are measured on their own, apart from what the application answers:
+//   site_refusals  - share of all requests sent that were refused that way;
+//   request_errors - share of requests left without an answer from the application: an HTTP error, no
+//                    answer at all, or still refused after every repeat.
+const siteRefusals = new Rate('site_refusals');
+const requestErrors = new Rate('request_errors');
+
+// How much refusing a run tolerates. The default is the 5% SLA; the CI smoke run, which checks that the
+// script and the API flows work rather than how much the site can carry, passes a looser value.
+const MAX_REFUSED_RATE = parseFloat(__ENV.MAX_REFUSED_RATE || '0.05');
+
+// Seconds to wait before repeating a refused request: inside a scenario, and in setup()/teardown(),
+// where one refused request would otherwise end the whole run or leave the login account behind.
+const REPEAT_DELAYS_S = [1, 2];
+const SETUP_REPEAT_DELAYS_S = [2, 4, 6, 8];
 
 // No stored credentials: setup() registers a throwaway login account for this run with a generated
 // password, and teardown() deletes it. The run used to log in to a permanent account whose password
@@ -36,13 +55,16 @@ export const options = {
   },
   thresholds: {
     // SLA criteria
-    http_req_failed: ['rate<0.05'], // Error Rate < 5%
-    'http_req_duration{scenario:main_load}': [
+    request_errors: ['rate<0.05'], // Error Rate < 5%
+    site_refusals: [`rate<${MAX_REFUSED_RATE}`], // Requests refused with "queue full"
+    // Response times of the requests the application answered; a refusal comes back in a quarter of a
+    // second and would only flatter the averages.
+    'http_req_duration{scenario:main_load,expected_response:true}': [
       'avg<2000',   // Average Response Time < 2000 ms
       'p(95)<3000',  // 95th Percentile < 3000 ms
       'p(99)<5000',  // 99th Percentile < 5000 ms
     ],
-    'http_req_duration{scenario:account_lifecycle}': [
+    'http_req_duration{scenario:account_lifecycle,expected_response:true}': [
       'avg<2000',
       'p(95)<3000',
       'p(99)<5000',
@@ -55,6 +77,33 @@ const headers = {
   'Accept': 'application/json',
   'User-Agent': 'k6 Performance Test',
 };
+
+function isQueueFull(res) {
+  return res.status === 503 && typeof res.body === 'string' && res.body.includes('queue full');
+}
+
+// The site's host answers some machines - hosted CI runners among them - with a page that asks a browser
+// to prove it is not automated. k6 is not a browser and cannot pass it.
+function isVerificationPage(res) {
+  return typeof res.body === 'string'
+    && (res.body.includes('Please wait while your request is being verified') || res.body.includes('<title>One moment, please...</title>'));
+}
+
+// Sends one request and repeats it while the site refuses it with "queue full". A refusal means the
+// request never reached the application, so sending it again - a POST included - does nothing twice.
+function send(method, url, body, repeatDelays = REPEAT_DELAYS_S) {
+  let repeats = 0;
+  for (;;) {
+    const res = http.request(method, url, body, { headers });
+    const refused = isQueueFull(res);
+    siteRefusals.add(refused);
+    if (!refused || repeats >= repeatDelays.length) {
+      requestErrors.add(refused || res.status === 0 || res.status >= 400);
+      return res;
+    }
+    sleep(repeatDelays[repeats++]);
+  }
+}
 
 function accountForm(name, email, password) {
   return {
@@ -85,7 +134,12 @@ export function setup() {
     password: generatePassword(),
   };
 
-  const res = http.post(`${BASE_URL}/api/createAccount`, accountForm('K6 Login User', user.email, user.password), { headers });
+  const res = send('POST', `${BASE_URL}/api/createAccount`, accountForm('K6 Login User', user.email, user.password), SETUP_REPEAT_DELAYS_S);
+  if (isVerificationPage(res)) {
+    // Nothing can be measured from here. The run is aborted (exit code 108) rather than failed: this says
+    // nothing about the site's performance or about the script. The CI workflow looks for this message.
+    exec.test.abort(`Site blocked this machine: ${BASE_URL} answered with its bot-verification page instead of the API, so the load test cannot run from here.`);
+  }
   let code;
   try {
     code = JSON.parse(res.body).responseCode;
@@ -94,19 +148,22 @@ export function setup() {
   }
   if (code !== 201) {
     // Try to remove whatever may have been created, then stop: every login check would fail anyway.
-    http.del(`${BASE_URL}/api/deleteAccount`, { email: user.email, password: user.password }, { headers });
-    throw new Error(`setup: registering the login account answered ${res.status} ${res.body}`);
+    send('DELETE', `${BASE_URL}/api/deleteAccount`, { email: user.email, password: user.password }, SETUP_REPEAT_DELAYS_S);
+    throw new Error(`setup: registering the login account answered ${res.status} ${String(res.body).slice(0, 300)}`);
   }
   return { user };
 }
 
 // Runs once after all VUs finish - also when thresholds fail - so the login account never outlives the run.
 export function teardown(data) {
-  http.del(`${BASE_URL}/api/deleteAccount`, { email: data.user.email, password: data.user.password }, { headers });
+  if (!data || !data.user) {
+    return; // setup() stopped before it registered an account
+  }
+  send('DELETE', `${BASE_URL}/api/deleteAccount`, { email: data.user.email, password: data.user.password }, SETUP_REPEAT_DELAYS_S);
 
   // deleteAccount answers 404 both for a missing account and for a wrong password, so its reply proves
   // nothing; looking the account up afterwards does.
-  const after = http.get(`${BASE_URL}/api/getUserDetailByEmail?email=${encodeURIComponent(data.user.email)}`, { headers });
+  const after = send('GET', `${BASE_URL}/api/getUserDetailByEmail?email=${encodeURIComponent(data.user.email)}`, null, SETUP_REPEAT_DELAYS_S);
   let gone = false;
   try {
     gone = JSON.parse(after.body).responseCode === 404;
@@ -126,7 +183,7 @@ export function mainLoadScenario(data) {
   const baseUrl = BASE_URL;
 
   // GET All Products List
-  let resProducts = http.get(`${baseUrl}/api/productsList`, { headers });
+  let resProducts = send('GET', `${baseUrl}/api/productsList`);
   check(resProducts, {
     'GET Products: HTTP Status is 200': (r) => r.status === 200,
     'GET Products: JSON responseCode is 200': (r) => {
@@ -142,7 +199,7 @@ export function mainLoadScenario(data) {
   sleep(Math.random() * 1.5 + 0.5); // Think time: 0.5s - 2.0s
 
   // GET All Brands List
-  let resBrands = http.get(`${baseUrl}/api/brandsList`, { headers });
+  let resBrands = send('GET', `${baseUrl}/api/brandsList`);
   check(resBrands, {
     'GET Brands: HTTP Status is 200': (r) => r.status === 200,
     'GET Brands: JSON responseCode is 200': (r) => {
@@ -159,7 +216,7 @@ export function mainLoadScenario(data) {
 
   // POST Search Product
   const searchProduct = __ENV.SEARCH_PRODUCT || 'tshirt';
-  let resSearch = http.post(`${baseUrl}/api/searchProduct`, { search_product: searchProduct }, { headers });
+  let resSearch = send('POST', `${baseUrl}/api/searchProduct`, { search_product: searchProduct });
   check(resSearch, {
     'POST Search: HTTP Status is 200': (r) => r.status === 200,
     'POST Search: JSON responseCode is 200': (r) => {
@@ -176,11 +233,7 @@ export function mainLoadScenario(data) {
 
   // POST Verify Login
   const user = data.user;
-  let resLogin = http.post(
-    `${baseUrl}/api/verifyLogin`,
-    { email: user.email, password: user.password },
-    { headers }
-  );
+  let resLogin = send('POST', `${baseUrl}/api/verifyLogin`, { email: user.email, password: user.password });
   check(resLogin, {
     'POST Login: HTTP Status is 200': (r) => r.status === 200,
     'POST Login: JSON responseCode is 200': (r) => {
@@ -203,7 +256,7 @@ export function mainLoadScenario(data) {
   sleep(Math.random() * 1.5 + 0.5);
 
   // GET User Detail By Email
-  let resUserDetail = http.get(`${baseUrl}/api/getUserDetailByEmail?email=${encodeURIComponent(user.email)}`, { headers });
+  let resUserDetail = send('GET', `${baseUrl}/api/getUserDetailByEmail?email=${encodeURIComponent(user.email)}`);
   check(resUserDetail, {
     'GET UserDetail: HTTP Status is 200': (r) => r.status === 200,
     'GET UserDetail: JSON responseCode is 200': (r) => {
@@ -232,7 +285,7 @@ export function accountLifecycleScenario() {
   const password = generatePassword();
 
   // Create Account
-  let resCreate = http.post(`${baseUrl}/api/createAccount`, accountForm(uniqueName, uniqueEmail, password), { headers });
+  let resCreate = send('POST', `${baseUrl}/api/createAccount`, accountForm(uniqueName, uniqueEmail, password));
   
   check(resCreate, {
     'Create: HTTP Status is 200': (r) => r.status === 200,
@@ -249,7 +302,7 @@ export function accountLifecycleScenario() {
   sleep(Math.random() * 2 + 1); // sleep 1s - 3s
 
   // Get User Details
-  let resDetail = http.get(`${baseUrl}/api/getUserDetailByEmail?email=${encodeURIComponent(uniqueEmail)}`, { headers });
+  let resDetail = send('GET', `${baseUrl}/api/getUserDetailByEmail?email=${encodeURIComponent(uniqueEmail)}`);
   check(resDetail, {
     'GetDetails: HTTP Status is 200': (r) => r.status === 200,
     'GetDetails: JSON responseCode is 200': (r) => {
@@ -265,7 +318,7 @@ export function accountLifecycleScenario() {
   sleep(Math.random() * 2 + 1);
 
   // Update Account
-  let resUpdate = http.put(`${baseUrl}/api/updateAccount`, {
+  let resUpdate = send('PUT', `${baseUrl}/api/updateAccount`, {
     name: `${uniqueName}_Updated`,
     email: uniqueEmail,
     password: password,
@@ -283,7 +336,7 @@ export function accountLifecycleScenario() {
     state: 'StateUpdated',
     city: 'CityUpdated',
     mobile_number: '0987654321',
-  }, { headers });
+  });
   
   check(resUpdate, {
     'Update: HTTP Status is 200': (r) => r.status === 200,
@@ -300,10 +353,10 @@ export function accountLifecycleScenario() {
   sleep(Math.random() * 2 + 1);
 
   // Delete Account
-  let resDelete = http.del(`${baseUrl}/api/deleteAccount`, {
+  let resDelete = send('DELETE', `${baseUrl}/api/deleteAccount`, {
     email: uniqueEmail,
     password: password,
-  }, { headers });
+  });
   
   check(resDelete, {
     'Delete: HTTP Status is 200': (r) => r.status === 200,

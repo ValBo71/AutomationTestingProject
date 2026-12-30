@@ -27,9 +27,42 @@ jobs:
       - name: Setup k6
         uses: grafana/setup-k6-action@v1
 
+      # The target is a shared public demo site that turns away part of its traffic with
+      # "503 queue full", and whose host answers some runners with a bot-verification page.
+      # This smoke run checks that the script and the API flows work, not how much the site can
+      # carry, so it tolerates up to half of the requests being refused (MAX_REFUSED_RATE; the
+      # script's own default is the 5% SLA) and puts the measured share on the run's summary page.
+      # A runner the site blocks cannot test anything: the script aborts with exit code 108 and
+      # the step ends green with a warning that says so. Every other failure fails the step, and
+      # its last error line becomes an annotation, readable without opening the log.
       - name: Run k6 Load Test (Smoke Test) - Automation Exercise
         working-directory: 02-Performance-Tests/02-K6/01-Automation-Exercise
-        run: k6 run -e USERS=2 -e RAMPUP=2s -e DURATION=10s k6_performance_test.js
+        run: |
+          set +e
+          k6 run -e USERS=2 -e RAMPUP=2s -e DURATION=10s -e MAX_REFUSED_RATE=0.5 k6_performance_test.js 2>&1 | tee k6-output.log
+          code=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$code" -eq 108 ] && grep -q 'Site blocked this machine' k6-output.log; then
+            reason="$(grep -m 1 -o 'Site blocked this machine[^"]*' k6-output.log)"
+            echo "::warning title=k6 load test skipped - the site blocked this runner::${reason}"
+            {
+              echo "### k6 load test skipped: the site blocked this runner"
+              echo
+              echo "${reason}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          refused="$(grep -m 1 -E '^ *site_refusals\.' k6-output.log | sed -E 's/^ *site_refusals\.+: *//' || true)"
+          if [ -n "$refused" ]; then
+            echo "k6, Automation Exercise - requests the site refused with \"503 queue full\": ${refused}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$code" -ne 0 ]; then
+            echo "::error title=k6 load test failed (exit code ${code})::$(grep 'level=error' k6-output.log | tail -n 1 | cut -c 1-400)"
+          fi
+          exit "$code"
 
       - name: Run k6 Load Test (Smoke Test) - QuickPizza
         working-directory: 02-Performance-Tests/02-K6/02-QuickPizza
