@@ -49,6 +49,25 @@ jobs:
           SLOW_MO_MS: "0"
         run: dotnet test AutomationExercise.sln -c Release --no-build --logger "trx;LogFileName=test-results.trx"
 
+      # The site's host answers some GitHub runners with a bot-verification page instead of the
+      # site, and a browser driven by Playwright does not pass it. The suite then skips every test
+      # and leaves this marker (see Infrastructure/SiteAvailability.cs). Skipped tests keep the job
+      # green, so this step is what makes a run that tested nothing say so: a warning on the run's
+      # summary page, with the reason. Any other failure still fails the step above.
+      - name: Report a Blocked Run
+        if: always()
+        run: |
+          marker="AutomationExercise.Tests/TestResults/site-blocked.txt"
+          if [ -f "$marker" ]; then
+            reason="$(head -n 1 "$marker")"
+            echo "::warning title=Tests skipped - the site blocked this runner::${reason}"
+            {
+              echo "### Tests skipped: the site blocked this runner"
+              echo
+              echo "${reason}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload TRX Test Results
         if: always()
         uses: actions/upload-artifact@v4

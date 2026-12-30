@@ -78,8 +78,87 @@ namespace AutomationExercise.Tests.Drivers
             // page therefore still loaded, and were a large part of why these tests needed retries.
             await context.RouteAsync(url => IsBlockedHost(url), route => route.AbortAsync());
 
+            // The site's own pages and form posts: asked again when the site answers "queue full".
+            await context.RouteAsync(url => IsSiteUrl(url), RetryWhenOverloadedAsync);
+
             var page = await context.NewPageAsync();
             return (playwright, browser, context, page);
+        }
+
+        /// <summary>How many times the site answered 503, and how many of those a repeat got past.</summary>
+        public static int OverloadedAnswers => _overloadedAnswers;
+        public static int OverloadedAnswersRecovered => _overloadedAnswersRecovered;
+        private static int _overloadedAnswers;
+        private static int _overloadedAnswersRecovered;
+
+        // Waits before each repeat. Four tries in all, a little over ten seconds at the longest - well
+        // inside the 30 seconds a locator waits for the page that follows.
+        private static readonly int[] OverloadRetryDelaysMs = { 1500, 3000, 6000 };
+
+        /// <summary>
+        /// Repeats a request the site turned away with 503 "This website is under heavy load (queue
+        /// full)", and hands the page the first answer that is not one.
+        ///
+        /// The site is a shared public demo and sheds load this way many times an hour. A 503 on the
+        /// first page of a test was already retried (SiteAvailability.GotoWithRetryAsync), but most
+        /// navigations in a test are clicks and form posts, and there the "queue full" page simply
+        /// replaced the cart, the payment form or the sign-up result: the next locator waited 30
+        /// seconds for a page that was never going to come, and the whole test was run again from the
+        /// top - which put still more load on a site that was already refusing it.
+        ///
+        /// "Queue full" means the request was turned away before the application saw it, so sending
+        /// the same request again - a POST included - repeats nothing. Only pages, form posts and
+        /// XHR calls are handled; images and styles go straight through. Redirects are not followed
+        /// here: the browser has to see a 302 itself, or the address bar would keep the old URL.
+        /// </summary>
+        private static async Task RetryWhenOverloadedAsync(IRoute route)
+        {
+            var resourceType = route.Request.ResourceType;
+            if (resourceType != "document" && resourceType != "xhr" && resourceType != "fetch")
+            {
+                await route.ContinueAsync();
+                return;
+            }
+
+            try
+            {
+                var response = await route.FetchAsync(new RouteFetchOptions { MaxRedirects = 0 });
+                var wasOverloaded = false;
+
+                foreach (var delayMs in OverloadRetryDelaysMs)
+                {
+                    if (response.Status != 503) break;
+
+                    wasOverloaded = true;
+                    System.Threading.Interlocked.Increment(ref _overloadedAnswers);
+                    await Task.Delay(delayMs);
+                    response = await route.FetchAsync(new RouteFetchOptions { MaxRedirects = 0 });
+                }
+
+                if (response.Status == 503)
+                {
+                    // Still overloaded after every repeat: the page gets the 503 and the test fails on it.
+                    System.Threading.Interlocked.Increment(ref _overloadedAnswers);
+                }
+                else if (wasOverloaded)
+                {
+                    System.Threading.Interlocked.Increment(ref _overloadedAnswersRecovered);
+                }
+
+                await route.FulfillAsync(new RouteFulfillOptions { Response = response });
+            }
+            catch (PlaywrightException)
+            {
+                // The page or the context closed while the request was in flight - nobody is waiting
+                // for this answer any more.
+            }
+        }
+
+        private static bool IsSiteUrl(string url)
+        {
+            return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                && Uri.TryCreate(Settings.BaseUrl, UriKind.Absolute, out var site)
+                && string.Equals(uri.Host, site.Host, StringComparison.OrdinalIgnoreCase);
         }
 
         // Covers googlesyndication, fundingchoicesmessages.google.com, googletagmanager, fonts.googleapis
