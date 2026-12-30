@@ -43,6 +43,25 @@ jobs:
       - name: Run NUnit Tests
         run: dotnet test AutomationExercise.ApiTests.sln -c Release --no-build --logger "trx;LogFileName=test-results.trx"
 
+      # Puts every failed test and the start of its error message on the run's page as an annotation,
+      # so the reason for a red run can be read without opening the log.
+      - name: Report Failed Tests
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, re
+          import xml.etree.ElementTree as ET
+
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          for path in glob.glob('AutomationExercise.ApiTests/TestResults/*.trx'):
+              for result in ET.parse(path).getroot().iterfind('.//t:UnitTestResult[@outcome="Failed"]', ns):
+                  lines = (result.findtext('.//t:Message', default='', namespaces=ns) or '').strip().splitlines()
+                  message = ' | '.join(line.strip() for line in lines[:3])[:300]
+                  # A cleanup message can carry the one-off password of a test account.
+                  message = re.sub(r'password [^)\s]+', 'password ***', message)
+                  print(f"::error title=Failed: {result.get('testName')}::{message}")
+          EOF
+
       - name: Upload TRX Test Results
         if: always()
         uses: actions/upload-artifact@v4
