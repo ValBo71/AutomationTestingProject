@@ -34,7 +34,7 @@ export default defineConfig({
    * Two projects, split by whether a browser is needed at all.
    *
    * The api project carries no `use.browserName` and matches only tests/api, so
-   * those 44 tests never start Chromium. That is worth the extra config: it
+   * those 48 tests never start Chromium. That is worth the extra config: it
    * takes seconds off every local run, and in CI it means the API suite can run
    * without `playwright install`, which is the slowest step in the pipeline.
    */

@@ -1,5 +1,5 @@
 import { APIResponse } from '@playwright/test';
-import { ApiClient, ensureOk } from '../core/apiClient';
+import { ApiClient, ensureOk, jsonOrNull } from '../core/apiClient';
 import { Api } from '../data/endpoints';
 import { MessagePayload } from '../data/testData';
 
@@ -19,8 +19,18 @@ export interface MessageDetail {
   description: string;
 }
 
+/** What the booking service writes into the inbox for every stay it accepts. */
+export const BOOKING_NOTICE_SUBJECT = 'You have a new booking!';
+
+/** The part of a booking that its inbox notification can be recognised by. */
+export interface BookingGuest {
+  firstname: string;
+  lastname: string;
+  email: string;
+}
+
 export class MessageClient extends ApiClient {
-  /** The contact form is public; reading the inbox is not. */
+  /** The contact form is public - a visitor writing in has no account. */
   create(payload: Partial<MessagePayload>): Promise<APIResponse> {
     return this.post(Api.message.base, { data: payload });
   }
@@ -47,7 +57,7 @@ export class MessageClient extends ApiClient {
   }
 
   /**
-   * Name-based undo, registered before a message is posted. See RoomClient.
+   * Subject-based undo, registered before a message is posted. See RoomClient.
    * Returns the delete response (or null when there was nothing to delete) so
    * the janitor can report a cleanup the service refused.
    */
@@ -55,6 +65,51 @@ export class MessageClient extends ApiClient {
     const messages = await this.listMessagesAsync();
     const match = messages.find((message) => message.subject === subject);
     return match ? this.remove(match.id) : null;
+  }
+
+  /**
+   * Finds the notification(s) the booking service left in the inbox for a guest.
+   *
+   * Every booking that is accepted also produces a message here: subject
+   * "You have a new booking!", sender "<firstname> <lastname>", and the guest's
+   * e-mail and phone. Nothing in the booking response mentions it.
+   *
+   * The inbox list carries no e-mail, so candidates are narrowed by subject and
+   * name and then confirmed on the detail route by the e-mail - which
+   * buildBooking() makes unique per call. The name alone would not do: every
+   * worker books as the same guest, so one test would pick up another test's
+   * notification, or a stranger's.
+   */
+  async findBookingNoticesAsync(guest: BookingGuest): Promise<MessageSummary[]> {
+    const sender = `${guest.firstname} ${guest.lastname}`;
+    const candidates = (await this.listMessagesAsync()).filter(
+      (message) => message.subject === BOOKING_NOTICE_SUBJECT && message.name === sender
+    );
+
+    const found: MessageSummary[] = [];
+    for (const candidate of candidates) {
+      const detail = await jsonOrNull<MessageDetail>(await this.getById(candidate.id));
+      if (detail?.email === guest.email) found.push(candidate);
+    }
+    return found;
+  }
+
+  /**
+   * Undo for the notification above, registered before a booking is made.
+   *
+   * Deleting a booking does not take its notification with it, so a suite that
+   * cleans up only its bookings leaves one message behind per booking, in an
+   * inbox everyone shares. Returns the last delete response - or the first one
+   * the service refused - so the janitor can report it; null when there was
+   * nothing to delete.
+   */
+  async removeBookingNoticesAsync(guest: BookingGuest): Promise<APIResponse | null> {
+    let last: APIResponse | null = null;
+    for (const notice of await this.findBookingNoticesAsync(guest)) {
+      last = await this.remove(notice.id);
+      if (!last.ok()) return last;
+    }
+    return last;
   }
 
   async listMessagesAsync(): Promise<MessageSummary[]> {
@@ -72,9 +127,9 @@ export class MessageClient extends ApiClient {
   /**
    * Posts a message and resolves the id the service assigned it.
    *
-   * Like room creation, the response is a bare `{"success": true}` with no id,
-   * so the inbox is read back and matched on the unique subject that
-   * buildMessage() generates.
+   * The response is the stored message, so the id is read straight from it.
+   * Mind the name: it is `messageid` here and on the detail route, but plain
+   * `id` in the inbox list - the same number under two names.
    */
   async createMessageAsync(payload: MessagePayload): Promise<number> {
     const response = await this.create(payload);
@@ -82,11 +137,10 @@ export class MessageClient extends ApiClient {
       throw new Error(`Message creation failed with ${response.status()}: ${await response.text()}`);
     }
 
-    const messages = await this.listMessagesAsync();
-    const created = messages.find((message) => message.subject === payload.subject);
-    if (!created) {
-      throw new Error(`Message "${payload.subject}" was reported created but is not in the inbox.`);
+    const created = await jsonOrNull<MessageDetail>(response);
+    if (!created || typeof created.messageid !== 'number') {
+      throw new Error(`Message creation answered ${response.status()} without the message: ${await response.text()}`);
     }
-    return created.id;
+    return created.messageid;
   }
 }

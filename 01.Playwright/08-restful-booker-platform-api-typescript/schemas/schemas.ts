@@ -47,6 +47,18 @@ export const BookingSchema = z
 
 export const BookingListSchema = z.object({ bookings: z.array(BookingSchema) }).strict();
 
+/**
+ * What creating a booking answers: the booking wrapped in an envelope that
+ * repeats its id one level up. The e-mail and phone that were sent are not
+ * echoed back - BookingSchema is strict, so the day they are, this says so.
+ */
+export const CreatedBookingSchema = z
+  .object({
+    bookingid: z.number().int().positive(),
+    booking: BookingSchema,
+  })
+  .strict();
+
 export const MessageSummarySchema = z
   .object({
     id: z.number().int().positive(),
@@ -82,9 +94,26 @@ export const MessageDetailSchema = z
 
 export const UnreadCountSchema = z.object({ count: z.number().int().min(0) }).strict();
 
-export const TokenSchema = z.object({ token: z.string().min(1) }).strict();
-
-export const ValidationSchema = z.object({ valid: z.boolean() }).strict();
+/**
+ * The one error envelope the room, booking, message and branding services
+ * share for a rejected body.
+ *
+ * `fieldErrors` is the part meant for a client: one human-readable sentence per
+ * broken rule, in no guaranteed order. `errorMessage` is the framework's own
+ * exception text - class names, method signatures and all - so the specs match
+ * on `fieldErrors` and never on that.
+ *
+ * There is no schema for the auth service because there is nothing to
+ * describe: login, validate and logout answer with a status and an empty body.
+ */
+export const ValidationErrorSchema = z
+  .object({
+    error: z.literal('BAD_REQUEST'),
+    errorCode: z.literal(400),
+    errorMessage: z.string().min(1),
+    fieldErrors: z.array(z.string().min(1)).min(1),
+  })
+  .strict();
 
 /**
  * Branding is not marked strict: it is the one payload the admin UI edits

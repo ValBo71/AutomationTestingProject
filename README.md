@@ -21,7 +21,7 @@ anyone can clone it and get the same result.
 **Start here:** [`08-restful-booker-platform-api-typescript`](./01.Playwright/08-restful-booker-platform-api-typescript)
 is the suite that best represents how I work now — a six-service system, Zod
 contract schemas, one session shared between HTTP and the browser, an undo stack
-that cleans up after every test, and eight platform defects held open as failing
+that cleans up after every test, and five platform defects held open as failing
 tests. Projects 01 and 03 are earlier work, kept for comparison rather than as a
 style reference.
 
@@ -54,7 +54,7 @@ of each rather than a scheduled snapshot.
 | 05 | [practice-expandtesting-api-csharp](./01.Playwright/05-practice-expandtesting-api-csharp) | C#, NUnit, Allure | 18 | ✅ | Notes API — registration, auth and a full note CRUD lifecycle. DTO models, token headers, JSON helpers. |
 | 06 | [the-internet-ui-typescript](./01.Playwright/06-the-internet-ui-typescript) | TypeScript | 60 | ✅ | All **44 challenges** on the-internet — iframes, shadow roots, native dialogs, HTTP auth, broken images. |
 | 07 | [uitestingplayground-ui-typescript](./01.Playwright/07-uitestingplayground-ui-typescript) | TypeScript | 43 | ✅ | All **29 challenges** on UI Test Automation Playground — randomised ids, overlays, elements that lie about their state. |
-| 08 | [restful-booker-platform-api-typescript](./01.Playwright/08-restful-booker-platform-api-typescript) | TypeScript, Zod | 56 | ✅ | Six-service booking platform. API tests, Zod contract validation, and hybrid tests that share one session between HTTP and the browser. |
+| 08 | [restful-booker-platform-api-typescript](./01.Playwright/08-restful-booker-platform-api-typescript) | TypeScript, Zod | 60 | ✅ | Six-service booking platform. API tests, Zod contract validation, and hybrid tests that share one session between HTTP and the browser. |
 
 ### Performance
 
@@ -82,20 +82,22 @@ Test suites are usually judged by whether they pass. These found real problems i
 the applications they point at, and each one is held open as a failing test
 rather than deleted or weakened — so the day it is fixed, the suite says so.
 
-**restful-booker-platform** (8 documented defects, see
+**restful-booker-platform** (5 open defects, see
 [its README](./01.Playwright/08-restful-booker-platform-api-typescript)):
 
-* **The message service has no authentication at all.** `/api/message/{id}`
-  returns a guest's name, e-mail address, phone number and full enquiry text with
-  no token. Other services on the same platform do require one.
+* **The message service can be read by anyone.** `/api/message/{id}` returns a
+  guest's name, e-mail address, phone number and full enquiry text with no
+  token. Other services on the same platform do require one.
 * **A room created through the API is never offered to the public.** The page
   requests the full room list, receives the new room, and renders the old three.
   Caching was ruled out with a network trace and five cache-busted reloads.
-* **Logout does not end a session.** The endpoint reports success; the token
-  keeps working, verified three times against fresh tokens.
-* Plus a `500` on an unknown token, a `500` instead of `404`, a creation endpoint
-  that returns no id, a branding update that reports success and writes nothing,
-  and a reversed date range reported as a booking conflict.
+* Plus a `500` from the report service on an unknown token, a `500` instead of
+  `404`, and a reversed date range reported as a booking conflict.
+* Three earlier findings no longer reproduce since the sandbox changed its
+  contract in late 2026 - a logout that did not end the session, a creation
+  endpoint that returned no id, and a `500` from the booking service on an
+  unknown token. Their tests turned red as designed and now assert the corrected
+  behaviour.
 
 **the-internet**: two server-side defects confirmed and marked as expected
 failures — `/forgot_password` returns HTTP 500, and the TinyMCE editor is

@@ -85,7 +85,7 @@ export interface RequestOptions {
  *
  * Only the `…Async` helpers use this - the raw methods still hand back whatever
  * the service said. The helpers are what specs build on ("the list of bookings",
- * "the inbox"), and a helper that turns a 401 or a 500 into an empty list makes
+ * "the inbox"), and a helper that turns a 403 or a 500 into an empty list makes
  * every "the deleted item is gone" poll pass on its first read, proving nothing.
  */
 export async function ensureOk(response: APIResponse, what: string): Promise<APIResponse> {

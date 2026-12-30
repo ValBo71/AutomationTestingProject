@@ -1,5 +1,5 @@
 import { APIResponse } from '@playwright/test';
-import { ApiClient, ensureOk } from '../core/apiClient';
+import { ApiClient, ensureOk, jsonOrNull } from '../core/apiClient';
 import { Api } from '../data/endpoints';
 import { BookingPayload } from '../data/testData';
 
@@ -13,12 +13,12 @@ export interface Booking {
 }
 
 export class BookingClient extends ApiClient {
-  /** Reading bookings requires both a room filter and an authenticated caller. */
+  /** Reading bookings requires an authenticated caller. */
   listForRoom(roomId: number): Promise<APIResponse> {
     return this.get(Api.booking.byRoom(roomId));
   }
 
-  /** Deliberately omits the roomid, to prove the service demands it. */
+  /** Omits the roomid: the service then answers with every booking it holds. */
   listWithoutRoomFilter(): Promise<APIResponse> {
     return this.get(Api.booking.base);
   }
@@ -45,7 +45,13 @@ export class BookingClient extends ApiClient {
     if (response.status() !== 201) {
       throw new Error(`Booking creation failed with ${response.status()}: ${await response.text()}`);
     }
-    return (await response.json()) as Booking;
+    // The envelope is {"bookingid": n, "booking": {...}} - the booking itself
+    // sits one level down, and carries its id as well.
+    const body = await jsonOrNull<{ bookingid: number; booking: Booking }>(response);
+    if (!body?.booking || typeof body.booking.bookingid !== 'number') {
+      throw new Error(`Booking creation answered 201 without the booking: ${await response.text()}`);
+    }
+    return body.booking;
   }
 
   async listBookingsAsync(roomId: number): Promise<Booking[]> {

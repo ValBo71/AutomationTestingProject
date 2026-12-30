@@ -5,8 +5,8 @@ API and API/UI automation against
 Winteringham's **restful-booker-platform** — a working hotel booking site built
 as a set of separate services behind one gateway.
 
-**55 tests, 8 spec files, all green.** 43 pure API tests and 12 hybrid tests that
-cross the HTTP/browser boundary in both directions. Seven of the 55 are known
+**60 tests, 8 spec files, all green.** 48 pure API tests and 12 hybrid tests that
+cross the HTTP/browser boundary in both directions. Five of the 60 are known
 defects, held open deliberately (see below).
 
 Where `06-the-internet-ui-typescript` covers breadth and
@@ -22,8 +22,8 @@ agree with the API about what exists.
 npm install
 npx playwright install chromium
 
-npm test              # everything - 55 tests
-npm run test:api      # 43 API tests, no browser is launched at all
+npm test              # everything - 60 tests
+npm run test:api      # 48 API tests, no browser is launched at all
 npm run test:ui       # 12 hybrid tests
 npm run test:headed   # watch the hybrid tests in a real browser
 npm run report        # open the HTML report
@@ -43,20 +43,35 @@ Six services, reached through one gateway at `/api/*`:
 
 | Service | Route | Guarded? | What it owns |
 |---|---|---|---|
-| Auth | `/api/auth/*` | — | Issues, validates and (nominally) revokes tokens |
+| Auth | `/api/auth/*` | — | Issues, validates and revokes tokens |
 | Room | `/api/room` | writes only | The hotel's rooms |
 | Booking | `/api/booking` | reads and deletes | Stays, and the rules about overlapping them |
-| Message | `/api/message` | **not at all** | Guest enquiries from the contact form |
+| Message | `/api/message` | changes only — **reads are open** | Guest enquiries from the contact form |
 | Branding | `/api/branding` | writes only | Hotel name, address, description |
 | Report | `/api/report` | yes | A calendar view built from bookings |
 
-They do not share conventions. Room creation answers `200 {"success": true}`;
-booking creation answers `201` with the new resource. Room and booking wrap
-validation errors in `{"errors": [...]}`; the message service returns a bare
-array. A missing token is `401` on reads and on writes such as creating a room
-or changing branding, but `403` on a delete. **Documenting
-those inconsistencies is a large part of what this suite is for** — a client
-written against one service's conventions silently mishandles another's.
+They share more conventions than they used to (see
+[When the platform itself changes](#when-the-platform-itself-changes)), and
+still not all of them:
+
+* **Creation** answers `201` with the new resource everywhere — but a booking
+  comes wrapped in `{"bookingid": …, "booking": {…}}` while a room and a message
+  come bare, and the same message id is `messageid` on one route and `id` on
+  another. Updates and deletes answer `202`.
+* **A rejected body** is `400` in one envelope across services, with a sentence
+  per broken rule in `fieldErrors`. But validation runs *before* the token is
+  looked at, so an anonymous caller with a broken body is told `400`, not `403`.
+* **A missing or unknown token** is `403` with an empty body — except on the
+  report, where a missing token is `400` and an unknown one is a `500`.
+* **The token** is handed out in a `Set-Cookie` header, with an empty body, and
+  every service reads it back from the cookie — except the auth service itself,
+  whose validate and logout want it in the JSON body.
+* **A refusal carries no text.** A wrong password, a missing token and a
+  double-booking are a status code and an empty body.
+
+**Documenting those inconsistencies is a large part of what this suite is
+for** — a client written against one service's conventions silently mishandles
+another's.
 
 ### How a test is wired
 
@@ -75,6 +90,8 @@ spec  ──▶  fixture  ──▶  client  ──▶  ApiClient  ──▶  Pl
   common flows.
 * **`fixtures/api.ts`** — authenticated and anonymous clients side by side, so
   "this endpoint is protected" is one line rather than a manual header dance.
+  Logins go through a request context of their own: login sets a cookie, and a
+  shared cookie jar would quietly authenticate the "anonymous" clients too.
 * **`schemas/schemas.ts`** — Zod contracts, mostly `.strict()`, so a *new* field
   in a response is a reported change rather than a silent one.
 
@@ -104,30 +121,35 @@ On top of that, state is pushed across the boundary in both directions:
 | UI → API | Type a room into the admin form, assert the **room service** holds it |
 | UI → API | Submit the public contact form, assert the **message service** holds it |
 | API → API | Create a booking, assert the **report service** shows it |
+| API → API | Create a booking, assert the **message service** received its notification |
 
-That last row matters more than it looks: report is a different service reading
-the same data, so it is the cheapest available proof that the two are wired
-together.
+Those last two rows matter more than they look: report and message are different
+services from the one that took the booking, so they are the cheapest available
+proof that the three are wired together.
 
 ---
 
 ## 🎯 Coverage
 
 ### Auth (`tests/api/auth.spec.ts`)
-Token issuing, validation and endpoint protection. Includes the check that a
-wrong password and an unknown username produce **identical** responses — correct
-behaviour, and worth pinning, because a helpful error message here is a way to
-enumerate accounts.
+Token issuing (as a cookie, not in the body), validation, revocation on logout
+and endpoint protection. Includes the check that a wrong password and an unknown
+username produce **identical** responses — correct behaviour, and worth pinning,
+because a helpful error message here is a way to enumerate accounts — and that
+logging one session out leaves the others alone, which is what lets every test
+log in for itself.
 
 ### Rooms (`tests/api/room.spec.ts`)
-Public read, guarded write, full create/update/delete lifecycle, and validation
-that reports every broken field at once rather than stopping at the first.
+Public read, guarded write, full create/update/delete lifecycle, creation that
+returns the new room with its id, and validation that reports every broken field
+at once rather than stopping at the first.
 
 ### Bookings (`tests/api/booking.spec.ts`)
 Anonymous guest booking, double-booking refusal, partial-overlap refusal,
-per-field validation, and the collection endpoint's refusal to answer without a
-room filter. Also pins that dates come back **exactly** as sent — a service that
-round-trips them through a timezone shifts a guest's stay by a day.
+per-field validation, the room filter, and the notification every accepted
+booking drops into the hotel's inbox. Also pins that dates come back **exactly**
+as sent — a service that round-trips them through a timezone shifts a guest's
+stay by a day.
 
 Every booking test creates its **own** room. The seeded rooms are shared with
 everyone else using the instance, and overlapping stays are rejected outright,
@@ -148,7 +170,7 @@ ways, and the unread badge.
 
 ---
 
-## 🐞 The seven defects
+## 🐞 The five open defects
 
 Each is kept as an expected failure rather than deleted or weakened. The
 assertions describe what the platform *should* do, so the day any of these is
@@ -161,23 +183,25 @@ test first observes the platform and then calls `markKnownDefect()`
 the documented behaviour, or once the defect is fixed (reported as an unexpected
 pass). Anything else fails as an ordinary test.
 
-### 1. Logout does not log anything out — `auth.spec.ts`
-`POST /api/auth/logout` answers `{"success": true}` and the token keeps working.
-Verified three times against fresh tokens: log in, confirm the token validates,
-log out, and the same token still validates **and** still opens protected
-endpoints. There is no way for a client to end a session.
+The numbers are the ones the defects were first written up under. Two have been
+retired since, so the list has gaps on purpose — see "Retired" below.
 
-### 2. An unknown token crashes the booking service — `auth.spec.ts`
-A syntactically valid but unknown token produces `500` from
-`GET /api/booking`. `/api/auth/validate` handles the same input correctly with a
-`403`, so the fault is in how the booking service consumes the cookie.
+### 2. An unknown token crashes the report service — `auth.spec.ts`
+A syntactically valid but unknown token produces `500` from `GET /api/report`.
+The booking service and `/api/auth/validate` handle the same input correctly
+with a `403`, so the fault is in how the report service consumes the cookie.
+(Under this number the same crash was first recorded on the *booking* service.
+That one is fixed; the report service still has it.)
 
-### 3. The message service has no authentication at all — `message.spec.ts`
+### 3. The message service can be read by anyone — `message.spec.ts`
 **The most serious finding here.** `/api/message` lists every enquiry and
 `/api/message/{id}` returns the sender's name, e-mail address, phone number and
-the full text of their message — with no token. The room and booking services in
-the same platform do require one, so this is a missing guard on one service
-rather than a platform-wide design decision.
+the full text of their message — with no token. The booking and report services
+in the same platform do require one, and the message service itself demands one
+to mark a message read or to delete it, so this is a missing guard on the reads
+rather than a platform-wide design decision. It is worse than it first looks:
+every booking is announced in this inbox with the guest's e-mail and phone, so
+the open inbox leaks the contact details of people who never wrote a message.
 
 ### 4. A room created over HTTP is never offered to the public — `roomSync.spec.ts`
 Commercially the most expensive one. Create a room, and `GET /api/room` returns
@@ -195,18 +219,32 @@ string — three cards every time.
 The body leaks the internal path (`"/room/9999"`), which incidentally confirms
 the gateway prefix is stripped before the service sees it.
 
-### 6. Room creation returns no id — `room.spec.ts`
-`200 {"success": true}`, no `Location` header, no resource. The only way to learn
-the id of what you just made is to re-read the whole collection and match on
-name — which is exactly what `RoomClient.createRoomAsync` has to do. The booking
-service, in the same platform, does it correctly.
-
 ### 7. A reversed date range is reported as a conflict — `booking.spec.ts`
-A checkout before the checkin gets `409 "Failed to create booking"` — the same
-status and the same message as a genuine double-booking. A client cannot tell
-the two apart, yet "those dates are taken" and "you have the dates backwards"
-need different messages on screen.
+A checkout before the checkin gets `409` with an empty body — exactly what a
+genuine double-booking gets. A client cannot tell the two apart, yet "those
+dates are taken" and "you have the dates backwards" need different messages on
+screen.
 
+
+### Retired: three findings the platform no longer shows
+Since the sandbox changed its contract in late November 2026 (see
+[When the platform itself changes](#when-the-platform-itself-changes)) three
+entries stopped reproducing. Their tests did what they were built to do - they
+turned red as unexpected passes - and each is now an ordinary test asserting the
+corrected behaviour:
+
+* **#1 Logout did not log anything out.** The endpoint reported success and the
+  token kept validating and kept opening protected endpoints. It is revoked now:
+  *"Logout revokes the token…"* in `auth.spec.ts`, which also checks the token
+  worked beforehand.
+* **#2, as first recorded: an unknown token crashed the booking service** with a
+  `500`. The booking service answers `403` now (*"A token nobody issued is
+  refused by the booking service"*). The entry stays open because the report
+  service has the same fault - see above.
+* **#6 Room creation returned no id.** It answered `200 {"success": true}`, and
+  the id had to be recovered by re-reading the collection and matching on the
+  name. It answers `201` with the room now: *"Creation answers 201 and returns
+  the new room, id included"* in `room.spec.ts`.
 
 ### Retired: a branding update that "wrote nothing"
 Listed until 2026-09-27 as *"`PUT /api/branding` answers 200 and discards the
@@ -227,15 +265,27 @@ a `400`, which a bare `test.fail()` had been counting as "defect still present".
 ## 🧹 Working against a shared instance
 
 This is a public sandbox. Other people are using it at the same moment, and it
-appears to be reseeded periodically — the message ids and the seeded `logoUrl`
-both changed mid-session. Three rules follow, and they shape most of the code:
+is reseeded periodically — the message ids and the seeded `logoUrl` both changed
+mid-session, and on 2026-12-30 the inbox went back to its single seeded message
+between two runs a few minutes apart. Three rules follow, and they shape most of
+the code:
 
 **1. Every test cleans up after itself, and the undo is armed *before* the
 write.** `fixtures/api.ts` provides a `janitor` that drains newest-first after
 every test, pass or fail.
 
-**2. Cleanup is registered by name, not by id.** Room and message creation do not
-return one, so an undo written after the fact has nothing to hold onto.
+That includes what a write causes elsewhere. Every accepted booking makes the
+booking service post a *"You have a new booking!"* message to the inbox, and
+deleting the booking leaves that message where it is - so a suite that tidied up
+only its bookings left one enquiry per booking behind. The `book` fixture arms
+both undos; the notification is found by the guest's e-mail, which
+`buildBooking()` makes unique, because the sender name is the same for every
+worker and matching on it would delete somebody else's.
+
+**2. Cleanup is registered by something known before the write - a name, a
+subject, an e-mail - not by id.** Creation returns the id now, but only once the
+response has arrived and been parsed; an undo that waits for it leaves a window
+in which a lost response or a thrown assertion leaks the item.
 
 **3. No test asserts on a total.** Row counts, message counts and unread counts
 all belong to the whole instance, never to one test. Assertions are scoped to a
@@ -270,7 +320,34 @@ it. While the outage lasts:
 The day the routes answer again the probe passes and the full suite runs, with
 no change to the code.
 
-## 🔍 Four things that went wrong while writing this
+### When the platform itself changes
+
+An outage can be waited out. A changed contract cannot, and this instance has
+had one: between the pipeline runs of 2026-11-23 (green) and 2026-11-30 (red)
+the sandbox began answering to a different contract, and every authenticated
+test failed at once - on `Unexpected end of JSON input`, reading a token out of a
+login body that was now empty.
+
+| | Before | Since late November 2026 |
+|---|---|---|
+| Login | `200 {"token": "…"}` | `200`, empty body, `Set-Cookie: token=…` |
+| Refused login / token | `401` / `403` with `{"error": "…"}` | `403`, empty body |
+| Validate, logout | `{"valid": true}`, `{"success": true}` | `200`, empty body |
+| Missing token | `401` on reads and writes, `403` on deletes | `403` everywhere (report: `400`) |
+| Create room / message | `200 {"success": true}` | `201` with the resource |
+| Create booking | `201` with the booking | `201 {"bookingid", "booking"}` |
+| Validation errors | `{"errors": […]}`, or a bare array from messages | `{"error", "errorCode", "errorMessage", "fieldErrors": […]}` |
+| Double-booking | `409 {"error": "Failed to create booking"}` | `409`, empty body |
+| Bookings without a room filter | `400 "Room ID is required"` | `200`, every booking |
+| Unread count requested by the page | `/api/message/count` | `/ui-api/message/count` |
+
+The suite was updated to the right-hand column on 2026-12-30. Three recorded
+findings had stopped reproducing and were retired (above); the rest still do.
+If the instance ever moves back, the same single symptom will point here:
+`AuthClient.loginAsAdminAsync` reports *"…set no token cookie"* and names the
+body it got instead.
+
+## 🔍 Five things that went wrong while writing this
 
 Recorded because each one changed the code, and because the first is the kind of
 mistake that ends up in a bug report to someone else's team.
@@ -301,16 +378,31 @@ after the delete, and passed three runs in four. `202 Accepted` means the work i
 queued, not done — the status code had been saying so all along. They are polled
 now.
 
+**An anonymous client that would not have been.** When login started answering
+with `Set-Cookie`, the obvious fix was to read the token from that header and
+carry on. But a Playwright request context keeps a cookie jar, and every client
+in a test shared one context - so after the login, the "anonymous" clients would
+have sent the admin token with every request. The protection tests would have
+failed for a confusing reason; the test documenting the unguarded inbox would
+have gone on "passing" while proving nothing. Logins now go through a context of
+their own (`authContext` in `fixtures/api.ts`).
+
 ---
 
 ## 📊 Stability
 
-Eight consecutive full runs, ~18 seconds each.
+Before the contract change: eight consecutive full runs, ~18 seconds each.
 
 Seven were clean at 56/56 (the count before the branding test was retired). One run had a single failure on a booking test that
 could not be reproduced in six targeted repeats, and which came back as a `500`
 from the host. Concurrency was investigated and ruled out as the cause: 22 rooms
 created four-at-a-time and then sequentially returned `200` every time.
+
+After the contract update of 2026-12-30: four consecutive full runs, all clean at
+60/60 - two with the local settings (4 workers, ~20 seconds) and two with the CI
+settings (2 workers, ~26 seconds). One of them ran with two look-alike messages
+planted in the inbox first - one with the subject and sender name of a suite
+booking notification - and both were still there afterwards.
 
 Local `retries` is deliberately left at **0** so that host flakiness stays
 visible rather than being quietly absorbed; CI uses 2. `RoomClient` retries

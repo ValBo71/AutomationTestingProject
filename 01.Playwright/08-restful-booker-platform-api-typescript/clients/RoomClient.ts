@@ -1,5 +1,5 @@
 import { APIResponse } from '@playwright/test';
-import { ApiClient, ensureOk } from '../core/apiClient';
+import { ApiClient, ensureOk, jsonOrNull } from '../core/apiClient';
 import { Api } from '../data/endpoints';
 import { RoomPayload } from '../data/testData';
 
@@ -38,11 +38,12 @@ export class RoomClient extends ApiClient {
   /**
    * Deletes a room found by its name, and says nothing if there is none.
    *
-   * This exists so cleanup can be registered *before* the room is created:
-   * the create endpoint does not return an id, so an undo written after the
-   * fact has nothing to hold on to, and an assertion that throws in between
-   * would leak the room onto the shared instance. Registering a name-based
-   * undo up front removes that window entirely.
+   * This exists so cleanup can be registered *before* the room is created.
+   * The id is only known once the create response has been received and
+   * parsed, so an undo that waits for it leaves a window: a response that
+   * never arrives, or an assertion that throws in between, would leak the room
+   * onto the shared instance. Registering a name-based undo up front removes
+   * that window entirely.
    *
    * Returns the delete response (or null when there was nothing to delete) so
    * the janitor can report a cleanup the service refused.
@@ -60,12 +61,12 @@ export class RoomClient extends ApiClient {
   }
 
   /**
-   * Creates a room and returns it.
+   * Creates a room and returns it, as the service echoed it back.
    *
-   * The create endpoint answers `{"success": true}` rather than echoing the
-   * new resource, and sends no Location header either, so the only way to learn
-   * the generated id is to read the collection back and match on the name -
-   * which is exactly why buildRoom() generates a unique one.
+   * The create endpoint answers 201 with the new room, id included, so nothing
+   * has to be read back. (It used to answer `{"success": true}` and the id had
+   * to be recovered from the collection by name. The unique name buildRoom()
+   * generates is still what cleanup is registered against.)
    */
   async createRoomAsync(payload: RoomPayload): Promise<Room> {
     let response = await this.create(payload);
@@ -75,7 +76,7 @@ export class RoomClient extends ApiClient {
      *
      * The host returned a single 500 "An unexpected error occurred" during a
      * full run. Concurrency was the obvious suspect and it was checked: 22
-     * rooms created four-at-a-time and then sequentially, every one a 200. So
+     * rooms created four-at-a-time and then sequentially, every one accepted. So
      * this is an occasional hiccup from a free-tier host, not a race worth
      * designing around, and one retry is enough to stop it derailing a run.
      *
@@ -91,10 +92,9 @@ export class RoomClient extends ApiClient {
       throw new Error(`Room creation failed with ${response.status()}: ${await response.text()}`);
     }
 
-    const rooms = await this.listRoomsAsync();
-    const created = rooms.find((room) => room.roomName === payload.roomName);
-    if (!created) {
-      throw new Error(`Room "${payload.roomName}" was reported created but is not in the list.`);
+    const created = await jsonOrNull<Room>(response);
+    if (!created || typeof created.roomid !== 'number') {
+      throw new Error(`Room creation answered ${response.status()} without the room: ${await response.text()}`);
     }
     return created;
   }

@@ -99,13 +99,20 @@ export class AdminPage {
 
   /**
    * Reloads the page and returns the unread count the page itself received
-   * from /api/message/count on the way in - the number the badge is supposed to
-   * render, captured from the same request rather than from a second call that
-   * other users could change in between.
+   * on the way in - the number the badge is supposed to render, captured from
+   * the same request rather than from a second call that other users could
+   * change in between.
+   *
+   * Matched on the end of the path, not on the whole of it. The page used to
+   * call the gateway directly (/api/message/count); it now goes through the
+   * front end's own proxy (/ui-api/message/count), and the first version of
+   * this helper, which looked for "/api/message/count", simply timed out. The
+   * prefix is the front end's business - the route underneath is the contract.
    */
   async reloadAndCaptureUnreadCountAsync(): Promise<number> {
+    const isUnreadCount = (url: string) => new URL(url).pathname.endsWith('/message/count');
     const [response] = await Promise.all([
-      this.page.waitForResponse((r) => r.url().includes('/api/message/count') && r.request().method() === 'GET'),
+      this.page.waitForResponse((r) => isUnreadCount(r.url()) && r.request().method() === 'GET'),
       this.page.reload(),
     ]);
     const body = (await response.json()) as { count: number };

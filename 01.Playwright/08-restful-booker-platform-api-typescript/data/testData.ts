@@ -146,15 +146,14 @@ export function buildMessage(overrides: Partial<MessagePayload> = {}): MessagePa
 }
 
 /**
- * Validation text the services return verbatim. Captured from live responses
- * rather than copied from documentation - several of these differ from what
- * the published API description claims.
+ * Validation text the services return verbatim, in the `fieldErrors` array of a
+ * 400. Captured from live responses rather than copied from documentation -
+ * several of these differ from what the published API description claims.
+ *
+ * Only validation has text to pin. A refused login, a missing token and a
+ * double-booking are answered with a status and an empty body.
  */
 export const Expected = {
-  invalidCredentials: 'Invalid credentials',
-  invalidToken: 'Invalid token',
-  bookingRoomIdRequired: 'Room ID is required',
-  bookingCreateFailed: 'Failed to create booking',
   blankFirstname: 'Firstname should not be blank',
   blankLastname: 'Lastname should not be blank',
   roomNameRequired: 'Room name must be set',
@@ -164,4 +163,5 @@ export const Expected = {
   messagePhoneLength: 'Phone must be between 11 and 21 characters.',
   messageSubjectLength: 'Subject must be between 5 and 100 characters.',
   messageBodyLength: 'Message must be between 20 and 2000 characters.',
+  brandingLogoUrlFormat: 'Url should be a correct url format',
 } as const;
